@@ -63,7 +63,8 @@ async def fetch_from_dtek(city: str, street: str) -> dict[str, Any]:
             await page.route("**/*", route_handler)
 
             await page.goto(DTEK_URL, wait_until="domcontentloaded", timeout=60000)
-            await page.wait_for_selector('meta[name="csrf-token"]', timeout=45000)
+            await page.wait_for_selector('meta[name="csrf-token"]', state="attached", timeout=30000)
+            csrf_token = await page.get_attribute('meta[name="csrf-token"]', "content")
 
             csrf_token = await page.get_attribute('meta[name="csrf-token"]', "content")
             if not csrf_token:
