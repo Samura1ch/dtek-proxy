@@ -19,7 +19,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Кэш: (city, street) -> (expires_at, payload_dict)
 _cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 _lock = asyncio.Lock()
 
@@ -33,7 +32,15 @@ async def fetch_from_dtek(city: str, street: str) -> dict[str, Any]:
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
-            args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+            args=[
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-extensions",
+                "--no-first-run",
+                "--mute-audio",
+            ],
         )
         try:
             context = await browser.new_context(
@@ -43,10 +50,20 @@ async def fetch_from_dtek(city: str, street: str) -> dict[str, Any]:
                     "Chrome/131.0.0.0 Safari/537.36"
                 ),
                 locale="uk-UA",
+                viewport={"width": 1280, "height": 720},
             )
             page = await context.new_page()
+
+            async def route_handler(route):
+                if route.request.resource_type in {"image", "media", "font", "stylesheet"}:
+                    await route.abort()
+                else:
+                    await route.continue_()
+
+            await page.route("**/*", route_handler)
+
             await page.goto(DTEK_URL, wait_until="domcontentloaded", timeout=60000)
-            await page.wait_for_selector('meta[name="csrf-token"]', timeout=20000)
+            await page.wait_for_selector('meta[name="csrf-token"]', timeout=45000)
 
             csrf_token = await page.get_attribute('meta[name="csrf-token"]', "content")
             if not csrf_token:
@@ -80,12 +97,13 @@ async def fetch_from_dtek(city: str, street: str) -> dict[str, Any]:
                 {"city": city, "street": street, "csrf": csrf_token},
             )
             if not isinstance(data, dict) or "data" not in data:
-                raise RuntimeError("Неожиданный формат ответа от ДТЭК.")
+                raise RuntimeError(f"Неожиданный формат ответа от ДТЭК: {str(data)[:200]}")
             return data
         finally:
             await browser.close()
 
 
+@app.get("/")
 @app.get("/health")
 async def health():
     return {"ok": True}
@@ -114,6 +132,7 @@ async def schedule(query: AddressQuery):
         try:
             payload = await fetch_from_dtek(city, street)
         except Exception as exc:
+            print(f"[fetch_from_dtek error] {type(exc).__name__}: {exc}", flush=True)
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
         _cache[key] = (now + CACHE_TTL_SEC, payload)
