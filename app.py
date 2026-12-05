@@ -1,6 +1,5 @@
 import asyncio
 import json
-import re
 import time
 from typing import Any
 from fastapi import FastAPI, HTTPException
@@ -71,44 +70,87 @@ async def _open_dtek_page(playwright_instance):
     return browser, page
 
 
-def _extract_streets_from_html(html_text: str) -> dict[str, list[str]]:
-    match = re.search(r"DisconSchedule\.streets\s*=\s*(\{.*?\})\s*;", html_text, re.DOTALL)
-    if not match:
-        return {}
-    raw_obj = json.loads(match.group(1))
-    if not isinstance(raw_obj, dict):
-        return {}
-    cleaned: dict[str, list[str]] = {}
-    for city, streets in raw_obj.items():
-        if isinstance(city, str) and isinstance(streets, list):
-            cleaned[city.strip()] = [str(s).strip() for s in streets if isinstance(s, str) and s.strip()]
-    return cleaned
+def _extract_balanced_json_object(text: str, start_pos: int) -> dict[str, Any] | None:
+    brace_start = text.find("{", start_pos)
+    if brace_start == -1:
+        return None
+
+    depth = 0
+    in_string = False
+    escape = False
+
+    for idx in range(brace_start, len(text)):
+        ch = text[idx]
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_string:
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                candidate = text[brace_start : idx + 1]
+                try:
+                    parsed = json.loads(candidate)
+                    return parsed if isinstance(parsed, dict) else None
+                except Exception:
+                    return None
+    return None
+
+
+def _extract_streets_from_scripts(scripts_text: list[str]) -> dict[str, list[str]]:
+    markers = ("DisconSchedule.streets", "DisconSchedule['streets']", 'DisconSchedule["streets"]')
+    for block in scripts_text:
+        if not isinstance(block, str):
+            continue
+        for marker in markers:
+            pos = block.find(marker)
+            if pos != -1:
+                obj = _extract_balanced_json_object(block, pos + len(marker))
+                if obj:
+                    cleaned: dict[str, list[str]] = {}
+                    for city, streets in obj.items():
+                        if isinstance(city, str) and isinstance(streets, list):
+                            cleaned[city.strip()] = [
+                                str(s).strip() for s in streets if isinstance(s, str) and s.strip()
+                            ]
+                    if cleaned:
+                        return cleaned
+    return {}
 
 
 async def fetch_directory_from_dtek() -> dict[str, list[str]]:
     async with async_playwright() as p:
         browser, page = await _open_dtek_page(p)
         try:
-            streets_map = await page.evaluate(
+            await page.wait_for_timeout(1500)
+            scripts_text = await page.evaluate(
                 """() => {
-                    if (window.DisconSchedule && typeof window.DisconSchedule.streets === 'object' && window.DisconSchedule.streets) {
-                        return window.DisconSchedule.streets;
+                    const out = [];
+                    for (const s of document.scripts) {
+                        if (s.textContent && s.textContent.includes('DisconSchedule')) {
+                            out.push(s.textContent);
+                        }
                     }
-                    return null;
+                    return out;
                 }"""
             )
-            if isinstance(streets_map, dict) and streets_map:
-                cleaned: dict[str, list[str]] = {}
-                for city, streets in streets_map.items():
-                    if isinstance(city, str) and isinstance(streets, list):
-                        cleaned[city.strip()] = [str(s).strip() for s in streets if isinstance(s, str) and s.strip()]
-                if cleaned:
-                    return cleaned
-
-            html_text = await page.content()
-            parsed = _extract_streets_from_html(html_text)
+            parsed = _extract_streets_from_scripts(scripts_text or [])
             if parsed:
                 return parsed
+
+            html_text = await page.content()
+            parsed_html = _extract_streets_from_scripts([html_text])
+            if parsed_html:
+                return parsed_html
 
             raise RuntimeError("Не удалось извлечь DisconSchedule.streets со страницы ДТЭК.")
         finally:
