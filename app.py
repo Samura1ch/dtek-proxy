@@ -8,7 +8,7 @@ from pydantic import BaseModel
 from playwright.async_api import async_playwright
 
 DTEK_URL = "https://www.dtek-dnem.com.ua/ua/shutdowns"
-CACHE_TTL_SEC = 600  # 10 минут для графиков по адресу
+CACHE_TTL_SEC = 600  # 10 минут для графиков по адресу и общего fact
 DIRECTORY_TTL_SEC = 3600  # 1 час для справочника городов и улиц
 
 app = FastAPI(title="DTEK Schedule API")
@@ -23,6 +23,7 @@ app.add_middleware(
 
 _cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 _dir_cache: tuple[float, dict[str, list[str]]] | None = None
+_fact_cache: tuple[float, dict[str, Any]] | None = None
 _lock = asyncio.Lock()
 
 
@@ -106,8 +107,12 @@ def _extract_balanced_json_object(text: str, start_pos: int) -> dict[str, Any] |
     return None
 
 
-def _extract_streets_from_scripts(scripts_text: list[str]) -> dict[str, list[str]]:
-    markers = ("DisconSchedule.streets", "DisconSchedule['streets']", 'DisconSchedule["streets"]')
+def _extract_js_prop_from_scripts(scripts_text: list[str], prop_name: str) -> dict[str, Any] | None:
+    markers = (
+        f"DisconSchedule.{prop_name}",
+        f"DisconSchedule['{prop_name}']",
+        f'DisconSchedule["{prop_name}"]',
+    )
     for block in scripts_text:
         if not isinstance(block, str):
             continue
@@ -116,15 +121,8 @@ def _extract_streets_from_scripts(scripts_text: list[str]) -> dict[str, list[str
             if pos != -1:
                 obj = _extract_balanced_json_object(block, pos + len(marker))
                 if obj:
-                    cleaned: dict[str, list[str]] = {}
-                    for city, streets in obj.items():
-                        if isinstance(city, str) and isinstance(streets, list):
-                            cleaned[city.strip()] = [
-                                str(s).strip() for s in streets if isinstance(s, str) and s.strip()
-                            ]
-                    if cleaned:
-                        return cleaned
-    return {}
+                    return obj
+    return None
 
 
 async def fetch_directory_from_dtek() -> dict[str, list[str]]:
@@ -143,16 +141,56 @@ async def fetch_directory_from_dtek() -> dict[str, list[str]]:
                     return out;
                 }"""
             )
-            parsed = _extract_streets_from_scripts(scripts_text or [])
-            if parsed:
-                return parsed
+            raw_obj = _extract_js_prop_from_scripts(scripts_text or [], "streets")
+            if not raw_obj:
+                html_text = await page.content()
+                raw_obj = _extract_js_prop_from_scripts([html_text], "streets")
 
-            html_text = await page.content()
-            parsed_html = _extract_streets_from_scripts([html_text])
-            if parsed_html:
-                return parsed_html
+            if raw_obj:
+                cleaned: dict[str, list[str]] = {}
+                for city, streets in raw_obj.items():
+                    if isinstance(city, str) and isinstance(streets, list):
+                        cleaned[city.strip()] = [
+                            str(s).strip() for s in streets if isinstance(s, str) and s.strip()
+                        ]
+                if cleaned:
+                    return cleaned
 
             raise RuntimeError("Не удалось извлечь DisconSchedule.streets со страницы ДТЭК.")
+        finally:
+            await browser.close()
+
+
+async def fetch_fact_from_dtek() -> dict[str, Any]:
+    async with async_playwright() as p:
+        browser, page = await _open_dtek_page(p)
+        try:
+            await page.wait_for_timeout(1500)
+            scripts_text = await page.evaluate(
+                """() => {
+                    const out = [];
+                    for (const s of document.scripts) {
+                        if (s.textContent && s.textContent.includes('DisconSchedule')) {
+                            out.push(s.textContent);
+                        }
+                    }
+                    return out;
+                }"""
+            )
+            blocks = scripts_text or []
+            fact_obj = _extract_js_prop_from_scripts(blocks, "fact")
+            preset_obj = _extract_js_prop_from_scripts(blocks, "preset")
+
+            if not fact_obj:
+                html_text = await page.content()
+                fact_obj = _extract_js_prop_from_scripts([html_text], "fact")
+                if not preset_obj:
+                    preset_obj = _extract_js_prop_from_scripts([html_text], "preset")
+
+            if not fact_obj or "data" not in fact_obj:
+                raise RuntimeError("Не удалось извлечь DisconSchedule.fact со страницы ДТЭК.")
+
+            return {"data": {}, "fact": fact_obj, "preset": preset_obj or {}}
         finally:
             await browser.close()
 
@@ -228,6 +266,30 @@ async def directory():
 
         _dir_cache = (now + DIRECTORY_TTL_SEC, streets_map)
         return {"streets": streets_map}
+
+
+@app.get("/fact")
+async def fact():
+    global _fact_cache
+    now = time.monotonic()
+    if _fact_cache and _fact_cache[0] > now:
+        return _fact_cache[1]
+
+    async with _lock:
+        now = time.monotonic()
+        if _fact_cache and _fact_cache[0] > now:
+            return _fact_cache[1]
+
+        try:
+            payload = await fetch_fact_from_dtek()
+        except Exception as exc:
+            if _fact_cache:
+                return _fact_cache[1]
+            print(f"[fetch_fact_from_dtek error] {type(exc).__name__}: {exc}", flush=True)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        _fact_cache = (now + CACHE_TTL_SEC, payload)
+        return payload
 
 
 @app.post("/")
