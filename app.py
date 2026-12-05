@@ -1,4 +1,6 @@
 import asyncio
+import json
+import re
 import time
 from typing import Any
 from fastapi import FastAPI, HTTPException
@@ -7,7 +9,8 @@ from pydantic import BaseModel
 from playwright.async_api import async_playwright
 
 DTEK_URL = "https://www.dtek-dnem.com.ua/ua/shutdowns"
-CACHE_TTL_SEC = 600  # 10 минут
+CACHE_TTL_SEC = 600  # 10 минут для графиков по адресу
+DIRECTORY_TTL_SEC = 3600  # 1 час для справочника городов и улиц
 
 app = FastAPI(title="DTEK Schedule API")
 
@@ -20,6 +23,7 @@ app.add_middleware(
 )
 
 _cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_dir_cache: tuple[float, dict[str, list[str]]] | None = None
 _lock = asyncio.Lock()
 
 
@@ -28,44 +32,94 @@ class AddressQuery(BaseModel):
     street: str
 
 
+def _create_browser_args() -> list[str]:
+    return [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-extensions",
+        "--no-first-run",
+        "--mute-audio",
+    ]
+
+
+async def _open_dtek_page(playwright_instance):
+    browser = await playwright_instance.chromium.launch(
+        headless=True,
+        args=_create_browser_args(),
+    )
+    context = await browser.new_context(
+        user_agent=(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        locale="uk-UA",
+        viewport={"width": 1280, "height": 720},
+    )
+    page = await context.new_page()
+
+    async def route_handler(route):
+        if route.request.resource_type in {"image", "media", "font", "stylesheet"}:
+            await route.abort()
+        else:
+            await route.continue_()
+
+    await page.route("**/*", route_handler)
+    await page.goto(DTEK_URL, wait_until="domcontentloaded", timeout=60000)
+    return browser, page
+
+
+def _extract_streets_from_html(html_text: str) -> dict[str, list[str]]:
+    match = re.search(r"DisconSchedule\.streets\s*=\s*(\{.*?\})\s*;", html_text, re.DOTALL)
+    if not match:
+        return {}
+    raw_obj = json.loads(match.group(1))
+    if not isinstance(raw_obj, dict):
+        return {}
+    cleaned: dict[str, list[str]] = {}
+    for city, streets in raw_obj.items():
+        if isinstance(city, str) and isinstance(streets, list):
+            cleaned[city.strip()] = [str(s).strip() for s in streets if isinstance(s, str) and s.strip()]
+    return cleaned
+
+
+async def fetch_directory_from_dtek() -> dict[str, list[str]]:
+    async with async_playwright() as p:
+        browser, page = await _open_dtek_page(p)
+        try:
+            streets_map = await page.evaluate(
+                """() => {
+                    if (window.DisconSchedule && typeof window.DisconSchedule.streets === 'object' && window.DisconSchedule.streets) {
+                        return window.DisconSchedule.streets;
+                    }
+                    return null;
+                }"""
+            )
+            if isinstance(streets_map, dict) and streets_map:
+                cleaned: dict[str, list[str]] = {}
+                for city, streets in streets_map.items():
+                    if isinstance(city, str) and isinstance(streets, list):
+                        cleaned[city.strip()] = [str(s).strip() for s in streets if isinstance(s, str) and s.strip()]
+                if cleaned:
+                    return cleaned
+
+            html_text = await page.content()
+            parsed = _extract_streets_from_html(html_text)
+            if parsed:
+                return parsed
+
+            raise RuntimeError("Не удалось извлечь DisconSchedule.streets со страницы ДТЭК.")
+        finally:
+            await browser.close()
+
+
 async def fetch_from_dtek(city: str, street: str) -> dict[str, Any]:
     async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-extensions",
-                "--no-first-run",
-                "--mute-audio",
-            ],
-        )
+        browser, page = await _open_dtek_page(p)
         try:
-            context = await browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/131.0.0.0 Safari/537.36"
-                ),
-                locale="uk-UA",
-                viewport={"width": 1280, "height": 720},
-            )
-            page = await context.new_page()
-
-            async def route_handler(route):
-                if route.request.resource_type in {"image", "media", "font", "stylesheet"}:
-                    await route.abort()
-                else:
-                    await route.continue_()
-
-            await page.route("**/*", route_handler)
-
-            await page.goto(DTEK_URL, wait_until="domcontentloaded", timeout=60000)
             await page.wait_for_selector('meta[name="csrf-token"]', state="attached", timeout=30000)
-            csrf_token = await page.get_attribute('meta[name="csrf-token"]', "content")
-
             csrf_token = await page.get_attribute('meta[name="csrf-token"]', "content")
             if not csrf_token:
                 raise RuntimeError("Не удалось получить CSRF-токен со страницы ДТЭК.")
@@ -108,6 +162,30 @@ async def fetch_from_dtek(city: str, street: str) -> dict[str, Any]:
 @app.get("/health")
 async def health():
     return {"ok": True}
+
+
+@app.get("/directory")
+async def directory():
+    global _dir_cache
+    now = time.monotonic()
+    if _dir_cache and _dir_cache[0] > now:
+        return {"streets": _dir_cache[1]}
+
+    async with _lock:
+        now = time.monotonic()
+        if _dir_cache and _dir_cache[0] > now:
+            return {"streets": _dir_cache[1]}
+
+        try:
+            streets_map = await fetch_directory_from_dtek()
+        except Exception as exc:
+            if _dir_cache:
+                return {"streets": _dir_cache[1], "stale": True}
+            print(f"[fetch_directory_from_dtek error] {type(exc).__name__}: {exc}", flush=True)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        _dir_cache = (now + DIRECTORY_TTL_SEC, streets_map)
+        return {"streets": streets_map}
 
 
 @app.post("/")
