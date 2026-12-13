@@ -94,35 +94,3 @@ class DtekBrowserClient:
 
     Page operations are serialized because a single Page cannot safely navigate
     and evaluate multiple independent DTEK requests at the same time.
-    """
-
-    def __init__(self) -> None:
-        self._playwright: Playwright | None = None
-        self._browser: Browser | None = None
-        self._context: BrowserContext | None = None
-        self._page: Page | None = None
-        self._lifecycle_lock = asyncio.Lock()
-        self._page_lock = asyncio.Lock()
-
-    def is_ready(self) -> bool:
-        return bool(
-            self._browser
-            and self._browser.is_connected()
-            and self._page
-            and not self._page.is_closed()
-        )
-
-    async def start(self) -> None:
-        async with self._lifecycle_lock:
-            if self.is_ready():
-                return
-
-            await self._dispose_unlocked()
-            logger.info("Starting persistent Playwright/Chromium instance")
-
-            self._playwright = await async_playwright().start()
-            try:
-                self._browser = await self._playwright.chromium.launch(
-                    headless=True,
-                    timeout=PAGE_NAVIGATION_TIMEOUT_MS,
-                    args=[
